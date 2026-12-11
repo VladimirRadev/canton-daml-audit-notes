@@ -1,0 +1,15 @@
+module S7_VoucherFixed where
+
+import S1_VaultVuln (Payout(..))
+
+template Voucher
+  with
+    issuer : Party
+    holder : Party
+    value : Decimal
+  where
+    signatory issuer
+    observer holder
+    choice Redeem : ContractId Payout
+      controller holder
+      do create Payout with operator = issuer; recipient = holder; amount = value

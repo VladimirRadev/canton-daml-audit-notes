@@ -1,0 +1,16 @@
+module S9_Deadline where
+
+import DA.Assert
+
+-- minimal surrounding definition for the two snippet lines
+template Offer
+  with
+    issuer : Party
+    expiresAt : Time
+  where
+    signatory issuer
+    choice Offer_Accept : ()
+      controller issuer
+      do
+        -- instead of: now <- getTime; assertMsg "expired" (now < expiresAt)
+        assertWithinDeadline "offer-expired" expiresAt

@@ -1,0 +1,17 @@
+module S2_VaultFixed where
+
+import S1_VaultVuln (Payout(..))
+
+template Vault
+  with
+    operator : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory operator, owner
+
+    choice Withdraw : ContractId Payout
+      with
+        recipient : Party
+      controller owner
+      do create Payout with operator = operator; recipient = recipient; amount = amount

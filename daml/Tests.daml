@@ -1,0 +1,202 @@
+module Tests where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Date (date, Month(..))
+import DA.Optional (fromSome)
+import DA.Text (isInfixOf)
+import DA.Time (time, hours, addRelTime)
+
+import qualified S1_VaultVuln as V1
+import qualified S2_VaultFixed as V2
+import qualified S3_QuoteVuln as Q3
+import qualified S4_QuoteFixed as Q4
+import qualified S5_HandleVuln as H5
+import qualified S6_RegistryFixed as R6
+import qualified S7_VoucherVuln as W7
+import qualified S7_VoucherFixed as W7F
+import qualified S8_Position as P8
+import qualified S8_PositionNoEnsure as P8N
+import qualified S9_Deadline as D9
+
+-- The submission must fail, and its error text must name the expected reason.
+failsWith : Text -> Either SubmitError a -> Script ()
+failsWith expected r = case r of
+  Right _ -> abort ("expected a failure containing: " <> expected)
+  Left e -> do
+    debug ("expected failure: " <> show e)
+    assertMsg ("wrong failure: " <> show e) (expected `isInfixOf` show e)
+
+-- Section 2 (vulnerable Vault): a non-stakeholder who is handed the contract drains it.
+s1_vault_vuln : Script ()
+s1_vault_vuln = do
+  operator <- allocateParty "s1-operator"
+  owner <- allocateParty "s1-owner"
+  attacker <- allocateParty "s1-attacker"
+  vault <- submit (actAs [operator, owner]) do
+    createCmd V1.Vault with operator; owner; amount = 100.0
+  -- Without visibility the attacker cannot use the contract at all.
+  trySubmit attacker (exerciseCmd vault V1.Withdraw with caller = attacker; recipient = attacker)
+    >>= failsWith "Could not find contract"
+  -- A stakeholder passes the contract on (explicit disclosure): now the attacker drains it.
+  d <- fromSome <$> queryDisclosure owner vault
+  payoutCid <- submit (actAs attacker <> disclose d) do
+    exerciseCmd vault V1.Withdraw with caller = attacker; recipient = attacker
+  payout <- fromSome <$> queryContractId attacker payoutCid
+  payout.recipient === attacker
+  payout.operator === operator
+  payout.amount === 100.0
+
+-- Section 2 (fixed Vault): the same disclosed contract no longer helps the attacker.
+s2_vault_fixed : Script ()
+s2_vault_fixed = do
+  operator <- allocateParty "s2-operator"
+  owner <- allocateParty "s2-owner"
+  attacker <- allocateParty "s2-attacker"
+  vault <- submit (actAs [operator, owner]) do
+    createCmd V2.Vault with operator; owner; amount = 100.0
+  d <- fromSome <$> queryDisclosure owner vault
+  trySubmit (actAs attacker <> disclose d) (exerciseCmd vault V2.Withdraw with recipient = attacker)
+    >>= failsWith "Authorization failure"
+  -- The owner still can.
+  payoutCid <- submit owner do exerciseCmd vault V2.Withdraw with recipient = owner
+  payout <- fromSome <$> queryContractId owner payoutCid
+  payout.recipient === owner
+
+-- Shared set-up for section 4: an offer from the seller, a real oracle quote, and a quote the buyer issued.
+quoteSetup : Text -> Script (Party, Party, Party, ContractId Q3.Quote, ContractId Q3.Quote, ContractId Q3.Quote, Disclosure, Disclosure)
+quoteSetup prefix = do
+  seller <- allocateParty (prefix <> "-seller")
+  oracle <- allocateParty (prefix <> "-oracle")
+  buyer <- allocateParty (prefix <> "-buyer")
+  realQuote <- submit oracle do
+    createCmd Q3.Quote with issuer = oracle; asset = "ACME"; price = 100.0
+  fakeQuote <- submit buyer do
+    createCmd Q3.Quote with issuer = buyer; asset = "ACME"; price = 1.0
+  otherAssetQuote <- submit oracle do
+    createCmd Q3.Quote with issuer = oracle; asset = "OTHER"; price = 1.0
+  realD <- fromSome <$> queryDisclosure oracle realQuote
+  otherD <- fromSome <$> queryDisclosure oracle otherAssetQuote
+  pure (seller, oracle, buyer, realQuote, fakeQuote, otherAssetQuote, realD, otherD)
+
+-- Section 4 (vulnerable SaleOffer): the buyer's own Quote sets the price.
+s3_quote_vuln : Script ()
+s3_quote_vuln = do
+  (seller, oracle, buyer, _, fakeQuote, _, _, _) <- quoteSetup "s3"
+  offer <- submit seller do
+    createCmd Q3.SaleOffer with seller; trustedOracle = oracle; asset = "ACME"
+  offerD <- fromSome <$> queryDisclosure seller offer
+  tradeCid <- submit (actAs buyer <> disclose offerD) do
+    exerciseCmd offer Q3.SaleOffer_Accept with buyer; quoteCid = fakeQuote
+  trade <- fromSome <$> queryContractId seller tradeCid
+  trade.price === 1.0
+
+-- Section 4 (fixed SaleOffer): self-issued and wrong-asset quotes are rejected; the oracle's quote works.
+s4_quote_fixed : Script ()
+s4_quote_fixed = do
+  (seller, oracle, buyer, realQuote, fakeQuote, otherAssetQuote, realD, otherD) <- quoteSetup "s4"
+  offer <- submit seller do
+    createCmd Q4.SaleOffer with seller; trustedOracle = oracle; asset = "ACME"
+  offerD <- fromSome <$> queryDisclosure seller offer
+  trySubmit (actAs buyer <> disclose offerD) (exerciseCmd offer Q4.SaleOffer_Accept with buyer; quoteCid = fakeQuote)
+    >>= failsWith "quote not from the trusted oracle"
+  trySubmit (actAs buyer <> discloseMany [offerD, otherD]) (exerciseCmd offer Q4.SaleOffer_Accept with buyer; quoteCid = otherAssetQuote)
+    >>= failsWith "quote is for another asset"
+  -- The buyer is not a stakeholder of the oracle's quote: Quote_Fetch plus disclosure lets it be used.
+  tradeCid <- submit (actAs buyer <> discloseMany [offerD, realD]) do
+    exerciseCmd offer Q4.SaleOffer_Accept with buyer; quoteCid = realQuote
+  trade <- fromSome <$> queryContractId seller tradeCid
+  trade.price === 100.0
+
+-- Section 5 (vulnerable Registrar): a claimant who cannot see the existing Handle claims the name again.
+s5_handle_vuln : Script ()
+s5_handle_vuln = do
+  registrar <- allocateParty "s5-registrar"
+  alice <- allocateParty "s5-alice"
+  bob <- allocateParty "s5-bob"
+  reg <- submit registrar do
+    createCmd H5.Registrar with registrar; users = [alice, bob]
+  _ <- submit alice do exerciseCmd reg H5.Claim with claimant = alice; name = "x"
+  -- Alice is a stakeholder of her Handle, so her own lookup finds it.
+  trySubmit alice (exerciseCmd reg H5.Claim with claimant = alice; name = "x")
+    >>= failsWith "name taken"
+  -- Bob is not a stakeholder of Alice's Handle: the lookup returns None and the claim succeeds.
+  _ <- submit bob do exerciseCmd reg H5.Claim with claimant = bob; name = "x"
+  handles <- query @H5.Handle registrar
+  length handles === 2
+  map (\(_, h) -> h.name) handles === ["x", "x"]
+
+-- Section 5 (fixed Registry): a second claim of a taken name fails, whoever submits it.
+s6_registry_fixed : Script ()
+s6_registry_fixed = do
+  registrar <- allocateParty "s6-registrar"
+  alice <- allocateParty "s6-alice"
+  bob <- allocateParty "s6-bob"
+  carol <- allocateParty "s6-carol"
+  reg0 <- submit registrar do
+    createCmd R6.Registry with registrar; users = [alice, bob]; taken = []
+  (reg1, _) <- submit alice do exerciseCmd reg0 R6.Claim with claimant = alice; name = "x"
+  trySubmit bob (exerciseCmd reg1 R6.Claim with claimant = bob; name = "x")
+    >>= failsWith "name taken"
+  -- The consumed Registry cannot be used again.
+  trySubmit bob (exerciseCmd reg0 R6.Claim with claimant = bob; name = "x")
+    >>= failsWith "Could not find contract"
+  -- A party outside `users` who is handed the Registry is stopped by the membership check.
+  regD <- fromSome <$> queryDisclosure registrar reg1
+  trySubmit (actAs carol <> disclose regD) (exerciseCmd reg1 R6.Claim with claimant = carol; name = "y")
+    >>= failsWith "not a registered user"
+  _ <- submit bob do exerciseCmd reg1 R6.Claim with claimant = bob; name = "y"
+  handles <- query @H5.Handle registrar
+  length handles === 2
+
+-- Section 6 (vulnerable Voucher): one voucher pays out twice.
+s7_voucher_vuln : Script ()
+s7_voucher_vuln = do
+  issuer <- allocateParty "s7-issuer"
+  holder <- allocateParty "s7-holder"
+  v <- submit issuer do createCmd W7.Voucher with issuer; holder; value = 10.0
+  _ <- submit holder do exerciseCmd v W7.Redeem
+  _ <- submit holder do exerciseCmd v W7.Redeem
+  payouts <- query @V1.Payout holder
+  length payouts === 2
+
+-- Section 6 (fixed Voucher, `nonconsuming` removed): the second redemption fails.
+s7_voucher_fixed : Script ()
+s7_voucher_fixed = do
+  issuer <- allocateParty "s7f-issuer"
+  holder <- allocateParty "s7f-holder"
+  v <- submit issuer do createCmd W7F.Voucher with issuer; holder; value = 10.0
+  _ <- submit holder do exerciseCmd v W7F.Redeem
+  trySubmit holder (exerciseCmd v W7F.Redeem) >>= failsWith "Could not find contract"
+  payouts <- query @V1.Payout holder
+  length payouts === 1
+
+-- Section 7: without `ensure`, Split creates a negative remainder; with it, the split is rejected.
+s8_position_ensure : Script ()
+s8_position_ensure = do
+  custodian <- allocateParty "s8-custodian"
+  owner <- allocateParty "s8-owner"
+  pn <- submit (actAs [custodian, owner]) do
+    createCmd P8N.Position with custodian; owner; amount = 10.0
+  (_, rest) <- submit owner do exerciseCmd pn P8N.Split with splitAmount = 15.0
+  restPos <- fromSome <$> queryContractId owner rest
+  restPos.amount === (-5.0)
+  p <- submit (actAs [custodian, owner]) do
+    createCmd P8.Position with custodian; owner; amount = 10.0
+  trySubmit owner (exerciseCmd p P8.Split with splitAmount = 15.0)
+    >>= failsWith "Template precondition violated"
+  _ <- submit owner do exerciseCmd p P8.Split with splitAmount = 4.0
+  pure ()
+
+-- Section 8: assertWithinDeadline accepts ledger time strictly before the deadline and rejects it at the deadline.
+s9_deadline : Script ()
+s9_deadline = do
+  issuer <- allocateParty "s9-issuer"
+  let t0 = time (date 2026 Dec 1) 12 0 0
+      deadline = addRelTime t0 (hours 1)  -- illustrative ledger times; the IDE ledger uses static time
+  setTime t0
+  o1 <- submit issuer do createCmd D9.Offer with issuer; expiresAt = deadline
+  o2 <- submit issuer do createCmd D9.Offer with issuer; expiresAt = deadline
+  submit issuer do exerciseCmd o1 D9.Offer_Accept
+  setTime deadline
+  trySubmit issuer (exerciseCmd o2 D9.Offer_Accept) >>= failsWith "offer-expired"

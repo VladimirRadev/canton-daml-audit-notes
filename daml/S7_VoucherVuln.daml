@@ -1,0 +1,16 @@
+module S7_VoucherVuln where
+
+import S1_VaultVuln (Payout(..))
+
+template Voucher
+  with
+    issuer : Party
+    holder : Party
+    value : Decimal
+  where
+    signatory issuer
+    observer holder
+    -- VULNERABLE: redeemable any number of times
+    nonconsuming choice Redeem : ContractId Payout
+      controller holder
+      do create Payout with operator = issuer; recipient = holder; amount = value

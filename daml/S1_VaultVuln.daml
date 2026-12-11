@@ -1,0 +1,26 @@
+module S1_VaultVuln where
+
+-- VULNERABLE: anyone who can see or is given this contract can drain it
+template Vault
+  with
+    operator : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory operator, owner
+
+    choice Withdraw : ContractId Payout
+      with
+        caller : Party
+        recipient : Party
+      controller caller
+      do create Payout with operator = operator; recipient = recipient; amount = amount
+
+template Payout
+  with
+    operator : Party
+    recipient : Party
+    amount : Decimal
+  where
+    signatory operator
+    observer recipient

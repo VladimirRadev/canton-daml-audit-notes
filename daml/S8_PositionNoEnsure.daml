@@ -1,0 +1,16 @@
+module S8_PositionNoEnsure where
+
+template Position
+  with
+    custodian : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory custodian, owner
+    choice Split : (ContractId Position, ContractId Position)
+      with splitAmount : Decimal
+      controller owner
+      do
+        a <- create this with amount = splitAmount
+        b <- create this with amount = amount - splitAmount
+        pure (a, b)

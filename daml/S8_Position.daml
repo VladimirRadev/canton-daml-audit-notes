@@ -1,0 +1,17 @@
+module S8_Position where
+
+template Position
+  with
+    custodian : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory custodian, owner
+    ensure amount > 0.0   -- without this line, Split can create a negative remainder
+    choice Split : (ContractId Position, ContractId Position)
+      with splitAmount : Decimal
+      controller owner
+      do
+        a <- create this with amount = splitAmount
+        b <- create this with amount = amount - splitAmount
+        pure (a, b)

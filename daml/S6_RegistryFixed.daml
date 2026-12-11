@@ -1,0 +1,23 @@
+module S6_RegistryFixed where
+
+import S5_HandleVuln (Handle(..))
+
+template Registry
+  with
+    registrar : Party
+    users : [Party]
+    taken : [Text]
+  where
+    signatory registrar
+    observer users
+    choice Claim : (ContractId Registry, ContractId Handle)
+      with
+        claimant : Party
+        name : Text
+      controller claimant
+      do
+        assertMsg "not a registered user" (claimant `elem` users)
+        assertMsg "name taken" (name `notElem` taken)
+        r <- create this with taken = name :: taken
+        h <- create Handle with registrar = registrar; owner = claimant; name = name
+        pure (r, h)

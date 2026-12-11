@@ -1,0 +1,31 @@
+module S5_HandleVuln where
+
+import DA.Optional (isNone)
+
+template Handle
+  with
+    registrar : Party
+    owner : Party
+    name : Text
+  where
+    signatory registrar, owner
+    key (registrar, name) : (Party, Text)
+    maintainer key._1
+
+template Registrar
+  with
+    registrar : Party
+    users : [Party]
+  where
+    signatory registrar
+    observer users
+    -- VULNERABLE: the lookup is not a uniqueness check
+    nonconsuming choice Claim : ContractId Handle
+      with
+        claimant : Party
+        name : Text
+      controller claimant
+      do
+        existing <- lookupByKey @Handle (registrar, name)
+        assertMsg "name taken" (isNone existing)
+        create Handle with registrar = registrar; owner = claimant; name = name

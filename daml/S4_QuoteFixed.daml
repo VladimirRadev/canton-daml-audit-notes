@@ -1,0 +1,21 @@
+module S4_QuoteFixed where
+
+import S3_QuoteVuln (Quote(..), Quote_Fetch(..), Trade(..))
+
+template SaleOffer
+  with
+    seller : Party
+    trustedOracle : Party
+    asset : Text
+  where
+    signatory seller
+    choice SaleOffer_Accept : ContractId Trade
+      with
+        buyer : Party
+        quoteCid : ContractId Quote
+      controller buyer
+      do
+        quote <- exercise quoteCid Quote_Fetch with fetcher = buyer
+        assertMsg "quote not from the trusted oracle" (quote.issuer == trustedOracle)
+        assertMsg "quote is for another asset" (quote.asset == asset)
+        create Trade with seller = seller; buyer = buyer; asset = asset; price = quote.price
